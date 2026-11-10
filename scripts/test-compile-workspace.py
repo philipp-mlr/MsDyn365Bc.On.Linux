@@ -33,6 +33,19 @@ with open(os.environ["FAKE_ALTOOL_CALLS"], "a") as log:
     log.write(json.dumps({"folders": [f["path"] for f in ws["folders"]], "opt": opt,
                           "stdin_is_null": os.path.samefile("/dev/stdin", "/dev/null"),
                           "term": os.environ.get("TERM")}) + "\n")
+def write_log(folder, name, lines):
+    # the shape of a real altool project log (AL 17)
+    log_dir = opt.get("--logdirectory")
+    if not log_dir:
+        return
+    os.makedirs(log_dir, exist_ok=True)
+    with open(os.path.join(log_dir, name + "_20261110_094535.log"), "w") as log:
+        log.write(f"Compilation started at: 2026-11-10 09:45:35\nProject: {name}\n"
+                  f"Path: {folder}\nCommand: alc -project:\"{folder}\"\n{'=' * 80}\n\n"
+                  "[OUT] Microsoft (R) AL Compiler version 17.0.34.45391\n")
+        for line in lines:
+            log.write("[OUT] " + line + "\n")
+        log.write(f"\n{'=' * 80}\nExit code: {1 if lines else 0}\n")
 failed = False
 for f in ws["folders"]:
     app = json.load(open(os.path.join(f["path"], "app.json")))
@@ -40,7 +53,9 @@ for f in ws["folders"]:
                if not os.path.exists(os.path.join(opt["--packagecachepath"], d["name"] + ".app"))]
     if missing or app["name"] in os.environ.get("FAKE_FAIL", ""):
         failed = True
+        write_log(f["path"], app["name"], json.loads(os.environ.get("FAKE_LOG_LINES", "[]")))
         continue
+    write_log(f["path"], app["name"], [])
     import zipfile
     with zipfile.ZipFile(os.path.join(opt["--outfolder"], app["name"] + ".app"), "w") as z:
         z.writestr("NavxManifest.xml",
@@ -145,6 +160,74 @@ class CompileWorkspaceTests(unittest.TestCase):
         self.assertNotEqual(r.returncode, 0)
         self.assertEqual(len(self.altool_calls()), 2)
         self.assertIn("Sales", r.stdout + r.stderr)
+
+    LOG_LINES = [
+        "src/Sales/Orders.Codeunit.al(5,9): error AL0118: The name 'Foo' does not exist in the current context.",
+        "src/Sales/Orders.Codeunit.al(7,1): warning AL0432: Method 'Bar' is marked for removal.",
+        "error AL1022: A package with publisher 'Microsoft', name 'System' could not be found",
+    ]
+
+    def fail_sales(self, *, gha=True, lines=None, summary=None):
+        log_dir = os.path.join(self.root, "compile-logs")
+        env = {"FAKE_FAIL": "Sales", "FAKE_LOG_LINES": json.dumps(lines or self.LOG_LINES)}
+        if gha:
+            env["GITHUB_ACTIONS"] = "true"
+        else:
+            env["GITHUB_ACTIONS"] = ""
+        env["GITHUB_STEP_SUMMARY"] = summary or ""
+        r = self.run_script(self.core, self.sales,
+                            flags=("--log-dir", log_dir, "--name-root", self.root), env=env)
+        self.assertNotEqual(r.returncode, 0)
+        return r
+
+    def test_failed_wave_prints_the_compiler_errors_of_the_failed_app(self):
+        r = self.fail_sales(gha=False)
+        out = r.stdout + r.stderr
+        self.assertIn("compile errors in Sales", out)
+        self.assertIn("src/Sales/Orders.Codeunit.al(5,9): error AL0118: The name 'Foo'", out)
+        self.assertIn("error AL1022: A package with publisher 'Microsoft'", out)
+        self.assertNotIn("warning AL0432", out)
+        self.assertNotIn("compile errors in Core", out)
+
+    def test_failed_wave_annotates_errors_at_their_repo_path(self):
+        r = self.fail_sales()
+        self.assertIn("::error file=apps/Sales/src/Sales/Orders.Codeunit.al,line=5,col=9,"
+                      "title=AL0118 (Sales)::The name 'Foo' does not exist in the current context.",
+                      r.stdout)
+        self.assertIn("::error title=AL1022 (Sales)::A package with publisher 'Microsoft', "
+                      "name 'System' could not be found", r.stdout)
+
+    def test_no_annotations_outside_github_actions(self):
+        r = self.fail_sales(gha=False)
+        self.assertNotIn("::error", r.stdout + r.stderr)
+
+    def test_annotation_text_is_escaped(self):
+        r = self.fail_sales(lines=["a.al(1,1): error AL0001: 100% sure, no: really"])
+        self.assertIn("::error file=apps/Sales/a.al,line=1,col=1,title=AL0001 (Sales)"
+                      "::100%25 sure, no: really", r.stdout)
+
+    def test_failed_wave_writes_the_errors_to_the_job_summary(self):
+        summary = os.path.join(self.root, "summary.md")
+        self.fail_sales(summary=summary)
+        with open(summary) as f:
+            text = f.read()
+        self.assertIn("### Compile failed", text)
+        self.assertIn("`apps/Sales/src/Sales/Orders.Codeunit.al:5`", text)
+        self.assertIn("**AL0118**", text)
+        self.assertIn("**AL1022**", text)
+        self.assertNotIn("AL0432", text)
+
+    def test_errors_per_app_are_capped(self):
+        lines = [f"a.al({i},1): error AL0118: e{i}" for i in range(1, 81)]
+        r = self.fail_sales(gha=False, lines=lines)
+        out = r.stdout + r.stderr
+        self.assertIn("e50", out)
+        self.assertNotIn("e51", out)
+        self.assertIn("30 more", out)
+
+    def test_failed_wave_without_error_lines_points_at_the_log(self):
+        r = self.fail_sales(gha=False, lines=["something else went wrong"])
+        self.assertIn("no error lines in", r.stdout + r.stderr)
 
     def test_name_from_dir_names_each_app_after_its_dir(self):
         r = self.run_script(self.core, self.sales, flags=("--name-from-dir",))

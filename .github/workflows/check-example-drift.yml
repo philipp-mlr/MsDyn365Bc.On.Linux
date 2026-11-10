@@ -51,6 +51,9 @@ jobs:
       - name: Third-party dependencies publish in dependency order
         run: python3 scripts/test-sort-apps-for-publish.py
 
+      - name: A failed publish says why on the run page
+        run: bash scripts/test-publish-app.sh
+
       # run-tests.sh batches its codeunit list across several suite-setup
       # requests once the joined ids pass BC's 2048-character CodeunitIds
       # field. A batch lost in that loop does not look like an error — it

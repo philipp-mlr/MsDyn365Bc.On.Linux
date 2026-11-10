@@ -1420,6 +1420,18 @@ jobs:
       # apps are available for upload even if a later step fails. Skipped
       # entirely when artifact_name_suffix is blank — see that input's
       # description for the uniqueness contract callers must uphold.
+      # altool keeps the full compiler output of each project only in
+      # compile-logs/; compile-workspace.py prints the errors, this keeps the
+      # rest (warnings, analyzer output) once the runner cleans up.
+      - name: Upload compiler logs (on failure)
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: compile-logs-${{ inputs.bc_version }}${{ inputs.artifact_name_suffix != '' && format('-{0}', inputs.artifact_name_suffix) || '' }}
+          path: compile-logs/
+          retention-days: 14
+          if-no-files-found: ignore
+
       # The staging dir deliberately does NOT start with a dot. upload-artifact@v4
       # silently excludes hidden files/directories unless include-hidden-files is
       # set — a leading-dot name here previously made `cp` succeed and the upload

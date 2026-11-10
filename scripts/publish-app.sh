@@ -42,6 +42,36 @@
 # "The original extensions have been restored") even if that body also
 # happens to contain one of the benign words.
 
+# Under GitHub Actions, put why a publish failed where people look: an
+# ::error annotation (run page, pull request checks) and a line in the job
+# summary. The full body stays in the log. Message: BC's JSON "Message"
+# field, else the first 500 characters of the body as is.
+#   _bc_publish_report_failure <app> <http code> <body file or message>
+_bc_publish_report_failure() {
+    [ "${GITHUB_ACTIONS:-}" = "true" ] || return 0
+    local name msg
+    name=$(basename "$1")
+    if [ -f "$3" ]; then
+        msg=$(python3 -c '
+import json, sys
+text = open(sys.argv[1], encoding="utf-8", errors="replace").read()
+try:
+    text = json.loads(text).get("Message") or text
+except (ValueError, AttributeError):
+    pass
+print(" ".join(text.split())[:500])' "$3")
+    else
+        msg="$3"
+    fi
+    [ -n "$msg" ] || msg="HTTP $2 with an empty body"
+    local escaped="${msg//%/%25}"
+    echo "::error title=Publish failed: ${name}::${escaped}"
+    if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+        # shellcheck disable=SC2016  # the backticks are Markdown
+        printf '### Publish failed\n\n- `%s` (HTTP %s): %s\n\n' "$name" "$2" "$msg" >> "$GITHUB_STEP_SUMMARY"
+    fi
+}
+
 bc_publish_app() {
     local app="$1"
     local dev_url="${2:-http://localhost:7049/BC/dev}"
@@ -97,6 +127,8 @@ bc_publish_app() {
         echo "       The publish may still be running inside BC. Raise"
         echo "       BC_PUBLISH_TIMEOUT if this app is known to publish slowly."
         echo ""
+        _bc_publish_report_failure "$app" "$code" \
+            "no answer from the dev endpoint within ${max_time}s (raise BC_PUBLISH_TIMEOUT if this app publishes slowly)"
         rm -f "$body"
         return 1
     fi
@@ -114,6 +146,7 @@ bc_publish_app() {
     echo "       Body:"
     sed 's/^/         /' "$body"
     echo ""
+    _bc_publish_report_failure "$app" "$code" "$body"
 
     # Full-Text Search is the one failure mode whose follow-on error points
     # somewhere completely wrong: the app never installs, and everything

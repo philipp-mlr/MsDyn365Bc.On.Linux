@@ -20,13 +20,22 @@ next wave starts. Nothing is ever written where a compiler is reading.
 
 --max-cpu is passed as altool's --maxcpucount; without it altool uses the
 number of processors. Per-project compiler logs go to --log-dir if given.
+
+When a wave fails and --log-dir is set, the compiler errors of every app that
+did not build are printed (altool itself only prints the log file name). Under
+GitHub Actions they also become ::error annotations at the file's path in the
+repo (relative to --name-root) and a "Compile failed" section in
+$GITHUB_STEP_SUMMARY, so a failed run says why on its summary page and in the
+pull request.
 """
 
 from __future__ import annotations
 
 import argparse
+import glob
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -106,6 +115,82 @@ def compile_wave(altool: list[str], wave: list[dict], package_cache: str, stagin
         return subprocess.run(cmd, stdin=subprocess.DEVNULL, env=env).returncode
     finally:
         os.unlink(ws.name)
+
+
+# "[OUT] src/X.Codeunit.al(5,9): error AL0118: msg" or "[OUT] error AL1022: msg"
+ERROR_LINE = re.compile(r"^\[OUT\] (?:(?P<file>.+?)\((?P<line>\d+),(?P<col>\d+)\): )?"
+                        r"error (?P<code>\w+): (?P<msg>.*)$")
+MAX_ERRORS_PER_APP = 50
+
+
+def find_log(log_dir: str, folder: str) -> str | None:
+    """The newest altool log of the project in folder (its "Path:" line names it)."""
+    want = os.path.realpath(folder)
+    found = []
+    for path in glob.glob(os.path.join(log_dir, "*.log")):
+        with open(path, encoding="utf-8", errors="replace") as f:
+            for line in f:
+                if line.startswith("Path: "):
+                    if os.path.realpath(line[6:].strip()) == want:
+                        found.append(path)
+                    break
+    return max(found, key=os.path.getmtime) if found else None
+
+
+def read_errors(log: str) -> list[dict]:
+    with open(log, encoding="utf-8", errors="replace") as f:
+        return [m.groupdict() for m in map(ERROR_LINE.match, f.read().splitlines()) if m]
+
+
+def escape_data(text: str) -> str:
+    return text.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+
+
+def escape_property(text: str) -> str:
+    return escape_data(text).replace(":", "%3A").replace(",", "%2C")
+
+
+def report_failed_apps(apps: list[dict], log_dir: str, root: str | None) -> None:
+    """Print the compiler errors of apps that did not build; annotate them on GitHub."""
+    github = os.environ.get("GITHUB_ACTIONS") == "true"
+    summary = []
+    for app in apps:
+        log = find_log(log_dir, app["dir"])
+        if log is None:
+            print(f"compile-workspace: no compiler log for {app['name']} in {log_dir}",
+                  file=sys.stderr)
+            continue
+        errors = read_errors(log)
+        if not errors:
+            print(f"compile-workspace: {app['name']} failed, no error lines in {log}",
+                  file=sys.stderr)
+            continue
+        app_path = os.path.relpath(os.path.abspath(app["dir"]), os.path.abspath(root or "."))
+        shown = errors[:MAX_ERRORS_PER_APP]
+        print(f"\ncompile errors in {app['name']} ({log}):", file=sys.stderr)
+        for e in shown:
+            where = f"{e['file']}({e['line']},{e['col']}): " if e["file"] else ""
+            print(f"  {where}error {e['code']}: {e['msg']}", file=sys.stderr)
+        if len(errors) > len(shown):
+            print(f"  ... and {len(errors) - len(shown)} more, see the log", file=sys.stderr)
+        for e in shown:
+            title = escape_property(f"{e['code']} ({app['name']})")
+            if e["file"]:
+                file = os.path.normpath(os.path.join(app_path, e["file"])).replace(os.sep, "/")
+                props = (f"file={escape_property(file)},line={e['line']},col={e['col']},"
+                         f"title={title}")
+                where = f"`{file}:{e['line']}` "
+            else:
+                props, where = f"title={title}", ""
+            if github:
+                print(f"::error {props}::{escape_data(e['msg'])}", flush=True)
+            summary.append(f"- `{app['name']}` {where}**{e['code']}** {e['msg']}")
+        if len(errors) > len(shown):
+            summary.append(f"- `{app['name']}`: {len(errors) - len(shown)} more errors in the log")
+    summary_file = os.environ.get("GITHUB_STEP_SUMMARY")
+    if github and summary_file and summary:
+        with open(summary_file, "a", encoding="utf-8") as f:
+            f.write("### Compile failed\n\n" + "\n".join(summary) + "\n\n")
 
 
 NO_WORKSPACE_COMPILE = (
@@ -189,6 +274,9 @@ def main(argv: list[str]) -> int:
                 shutil.move(path, os.path.join(args.out_dir, target))
         finally:
             shutil.rmtree(staging, ignore_errors=True)
+        if rc != 0 and args.log_dir:
+            report_failed_apps([a for a in wave if a["id"] not in built], args.log_dir,
+                               args.name_root)
         if rc != 0:
             print(f"compile-workspace: wave {number} failed ({names}), altool exit code {rc}",
                   file=sys.stderr)
